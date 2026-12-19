@@ -67,6 +67,7 @@ const NOTIFY_INTERVAL = 24 * 3600 * 1000;  // ⏱️ 24小时通知间隔
 const fraudDb = 'https://raw.githubusercontent.com/Squarelan/telegram-verify-bot/main/data/fraud.db';
 const notificationUrl = 'https://raw.githubusercontent.com/Squarelan/telegram-verify-bot/main/data/notification.txt';
 const enable_notification = false;
+const MESSAGE_MAP_TTL = 30 * 24 * 3600;  // 回复关联保留 30 天
 const MAX_VERIFY_ATTEMPTS = 10;  // 🔢 最多尝试10次
 const VERIFICATION_TTL = 300;  // ⏱️ 验证码过期时间：5分钟（300秒）
 const VERIFIED_TTL = 259200;  // ⏱️ 验证成功有效期：3天（259200秒）
@@ -379,55 +380,55 @@ async function handleListWhitelist(message) {
 /**
  * 处理回调查询（按钮点击）
  */
-async function onCallbackQuery(callbackQuery) {
-  try {
-    const userId = callbackQuery.from.id.toString();
-    const data = callbackQuery.data;
-    const messageId = callbackQuery.message.message_id;
+async function activeChallenge(userId) {
+  const raw = await lan.get('verify-' + userId);
+  if (!raw) return null;
+  let state;
+  try { state = JSON.parse(raw); } catch { return null; }
+  if (!state?.challenge || !Number.isFinite(state.expires) || Date.now() >= state.expires) return null;
+  return state;
+}
 
-    // 格式: verify_{answer}_{correctAnswer}
-    if (!data.startsWith('verify_')) {
-      return;
-    }
-
-    const [, userAnswer, correctAnswer] = data.split('_');
-
-    if (userAnswer === correctAnswer) {
-      await lan.put('verified-' + userId, 'true', { expirationTtl: VERIFIED_TTL });  // ✅ 3天有效期
-      await lan.delete('verify-' + userId);
-      await lan.delete('verify-attempts-' + userId);
-      
-      await requestTelegram('editMessageText', makeReqBody({
-        chat_id: userId,
-        message_id: messageId,
-        text: '✅ 验证成功，你现在可以使用机器人了！',
-        reply_markup: undefined
-      }));
-    } else {
-      // ✅ 新增：记录尝试次数
-      const attempts = parseInt(await lan.get('verify-attempts-' + userId) || '0') + 1;
-      
-      if (attempts >= MAX_VERIFY_ATTEMPTS) {
-        await lan.delete('verify-' + userId);
-        await lan.put('isblocked-' + userId, 'true');
-        await requestTelegram('editMessageText', makeReqBody({
-          chat_id: userId,
-          message_id: messageId,
-          text: '❌ 验证失败次数过多，已屏蔽',
-          reply_markup: undefined
-        }));
-      } else {
-        await lan.put('verify-attempts-' + userId, attempts.toString(), { expirationTtl: VERIFICATION_TTL });  // ✅ 5分钟过期
-        await requestTelegram('answerCallbackQuery', makeReqBody({
-          callback_query_id: callbackQuery.id,
-          text: `❌ 回答错误 (${attempts}/${MAX_VERIFY_ATTEMPTS})，请重新尝试`,
-          show_alert: true
-        }));
-      }
-    }
-  } catch (err) {
-    console.error('处理回调查询错误:', err);
+async function checkAnswer(userId, challenge, choice) {
+  const state = await activeChallenge(userId);
+  if (state?.challenge !== challenge) return 'expired';
+  const key = 'verify-attempts-' + userId + '-' + challenge;
+  const attempts = Number(await lan.get(key) || '0');
+  if (await lan.get('isblocked-' + userId) || await lan.get('verified-' + userId) ||
+      !Number.isInteger(attempts) || attempts >= MAX_VERIFY_ATTEMPTS || Date.now() >= state.expires) {
+    return 'expired';
   }
+  if (choice === state.answer) {
+    await lan.put('verified-' + userId, 'true', { expirationTtl: VERIFIED_TTL });
+    await lan.delete('verify-' + userId);
+    return 'passed';
+  }
+  if (attempts + 1 >= MAX_VERIFY_ATTEMPTS) {
+    await lan.put('isblocked-' + userId, 'true');
+    await lan.delete('verify-' + userId);
+    return 'blocked';
+  }
+  await lan.put(key, String(attempts + 1), { expirationTtl: VERIFICATION_TTL });
+  return 'incorrect';
+}
+
+async function onCallbackQuery(callbackQuery) {
+  const userId = String(callbackQuery.from.id);
+  const data = callbackQuery.data;
+  if (typeof data !== 'string' || !data.startsWith('verify_')) return;
+  const match = /^verify_([0-9a-f]{32})_(\d{2})$/.exec(data);
+  const status = match && String(callbackQuery.message?.chat?.id) === userId
+    ? await checkAnswer(userId, match[1], match[2]) : 'expired';
+  const notice = status === 'expired' ? '题目已失效，请重新发送消息获取新题'
+    : status === 'incorrect' ? '回答错误，请重新尝试' : '';
+  await requestTelegram('answerCallbackQuery', makeReqBody({
+    callback_query_id: callbackQuery.id, text: notice, show_alert: !!notice
+  })).catch(() => console.warn('回调通知发送失败'));
+  if (notice) return;
+  await requestTelegram('editMessageText', makeReqBody({
+    chat_id: userId, message_id: callbackQuery.message.message_id,
+    text: status === 'passed' ? '✅ 验证成功，你现在可以使用机器人了！' : '❌ 验证失败次数过多，已屏蔽'
+  }));
 }
 
 /**
@@ -465,7 +466,7 @@ async function handleGuestMessage(message) {
       });
       
       if (forwardReq.ok) {
-        await lan.put('msg-map-' + forwardReq.result.message_id, chatId);
+        await lan.put('msg-map-' + forwardReq.result.message_id, chatId, { expirationTtl: MESSAGE_MAP_TTL });
         return handleNotify(message, chatId);
       }
       return;
@@ -483,28 +484,30 @@ async function handleGuestMessage(message) {
     // 检查是否已验证
     const verified = await lan.get('verified-' + chatId);
     if (!verified) {
-      const expected = await lan.get('verify-' + chatId);
+      const expected = await activeChallenge(chatId);
     
       // ✨ 如果没有进行中的验证，才生成新题
       if (!expected) {
         const { question, answer } = generateMathProblem();
-        await lan.put('verify-' + chatId, answer, { expirationTtl: VERIFICATION_TTL });
-        await lan.put('verify-attempts-' + chatId, '0', { expirationTtl: VERIFICATION_TTL });
-    
+        const challenge = crypto.randomUUID().replaceAll('-', '');
+        await lan.put('verify-' + chatId, JSON.stringify({
+          challenge, answer, expires: Date.now() + VERIFICATION_TTL * 1000
+        }), { expirationTtl: VERIFICATION_TTL });
+
         const options = generateOptions(parseInt(answer));
         const formattedOptions = options.map(opt => String(opt).padStart(2, '0'));
     
         const keyboard = {
           inline_keyboard: [
             [
-              { text: formattedOptions[0], callback_data: `verify_${formattedOptions[0]}_${answer}` },
-              { text: formattedOptions[1], callback_data: `verify_${formattedOptions[1]}_${answer}` },
-              { text: formattedOptions[2], callback_data: `verify_${formattedOptions[2]}_${answer}` }
+              { text: formattedOptions[0], callback_data: `verify_${challenge}_${formattedOptions[0]}` },
+              { text: formattedOptions[1], callback_data: `verify_${challenge}_${formattedOptions[1]}` },
+              { text: formattedOptions[2], callback_data: `verify_${challenge}_${formattedOptions[2]}` }
             ],
             [
-              { text: formattedOptions[3], callback_data: `verify_${formattedOptions[3]}_${answer}` },
-              { text: formattedOptions[4], callback_data: `verify_${formattedOptions[4]}_${answer}` },
-              { text: formattedOptions[5], callback_data: `verify_${formattedOptions[5]}_${answer}` }
+              { text: formattedOptions[3], callback_data: `verify_${challenge}_${formattedOptions[3]}` },
+              { text: formattedOptions[4], callback_data: `verify_${challenge}_${formattedOptions[4]}` },
+              { text: formattedOptions[5], callback_data: `verify_${challenge}_${formattedOptions[5]}` }
             ]
           ]
         };
@@ -539,7 +542,7 @@ async function handleGuestMessage(message) {
     });
 
     if (forwardReq.ok) {
-      await lan.put('msg-map-' + forwardReq.result.message_id, chatId);
+      await lan.put('msg-map-' + forwardReq.result.message_id, chatId, { expirationTtl: MESSAGE_MAP_TTL });
       return handleNotify(message, chatId);
     }
   } catch (err) {

@@ -1,5 +1,11 @@
 # Telegram-verify-bot
 
+> 升级说明：无需变更 D1 表。部署前发出的旧题失效，重新发消息即可获取新题，已有通过记录不受影响。按钮只传题号与所选值，提交时由服务端校验当前题目。D1 使用事务批处理，KV 为最终一致存储，跨节点并发时无法保证严格的一次性消费，建议高并发使用 D1。
+>
+> 消息回复映射默认保留 30 天，可调整 MESSAGE_MAP_TTL。KV 对新映射设置过期时间，旧映射不会自动补 TTL。D1 查询时检查时限，可在部署时添加每日 Cron 清理过期映射与验证记录。
+>
+> 可用 Node.js 24 运行 `node --test tests/*.cjs`，测试使用内存数据库和模拟请求。
+
 一个基于 Cloudflare Workers 的 Telegram 消息转发机器人，集成了数学验证、反欺诈和用户管理功能。支持 KV 版本和 D1 版本。
 
 > 💡 本项目参考 [NFD](https://github.com/LloydAsp/nfd)，在其基础上增加了多重验证和管理功能。
@@ -97,7 +103,7 @@ let lan = env.lan;
 |------|------|
 | whitelist-{userId} | 白名单标记 |
 | verify-{userId} | 当前验证码答案 |
-| verify-attempts-{userId} | 验证尝试次数 |
+| verify-attempts-{userId}-{challenge} | 验证尝试次数 |
 | verified-{userId} | 验证成功标记（3天过期） |
 | isblocked-{userId} | 屏蔽标记 |
 | msg-map-{messageId} | 消息映射关系 |

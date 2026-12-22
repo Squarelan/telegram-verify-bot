@@ -68,6 +68,7 @@ const NOTIFY_INTERVAL = 24 * 3600 * 1000;  // ⏱️ 24小时通知间隔
 const fraudDb = 'https://raw.githubusercontent.com/Squarelan/telegram-verify-bot/main/data/fraud.db';
 const notificationUrl = 'https://raw.githubusercontent.com/Squarelan/telegram-verify-bot/main/data/notification.txt';
 const enable_notification = false;
+const MESSAGE_MAP_TTL = 30 * 24 * 3600;  // 回复关联保留 30 天
 const MAX_VERIFY_ATTEMPTS = 10;  // 🔢 最多尝试10次
 const VERIFICATION_TTL = 300;  // ⏱️ 验证码过期时间：5分钟（300秒）
 const VERIFIED_TTL = 259200;  // ⏱️ 验证成功有效期：3天（259200秒）
@@ -134,9 +135,9 @@ class Database {
     // ✨ 改进：直接在 SQL 中过滤过期数据，更高效
     const result = await this.d1.prepare(
       'SELECT answer, attempts, created_at FROM verification WHERE user_id = ? AND created_at > ?'
-    ).bind(userId.toString(), Date.now() - 300000).first();
+    ).bind(userId.toString(), Date.now() - VERIFICATION_TTL * 1000).first();
     
-    return result || null;
+    return result && /^[a-f0-9]{32}:\d{2}$/.test(result.answer) ? result : null;
   }
 
   async setVerification(userId, answer, attempts = 0) {
@@ -145,32 +146,40 @@ class Database {
     ).bind(userId.toString(), answer, attempts, Date.now()).run();
   }
 
-  async updateVerificationAttempts(userId, attempts) {
-    await this.d1.prepare(
-      'UPDATE verification SET attempts = ? WHERE user_id = ?'
-    ).bind(attempts, userId.toString()).run();
+  // 用同一批事务核对并消费当前题。复用 answer TEXT 存储题号与答案，无需迁移表。
+  async recordAnswer(userId, state, correct) {
+    const now = Date.now();
+    const active = 'user_id = ? AND answer = ? AND created_at > ?';
+    const args = [userId, state.answer, now - VERIFICATION_TTL * 1000];
+    const query = (sql, ...values) => this.d1.prepare(sql).bind(...values);
+    if (correct) {
+      const [grant] = await this.d1.batch([
+        query(`INSERT OR REPLACE INTO verified_users (user_id, expiry_time)
+               SELECT user_id, ? FROM verification WHERE ${active} AND attempts < ?
+               AND NOT EXISTS (SELECT 1 FROM blocked_users WHERE user_id = ?)`,
+              now + VERIFIED_TTL * 1000, ...args, MAX_VERIFY_ATTEMPTS, userId),
+        query(`DELETE FROM verification WHERE ${active}`, ...args)
+      ]);
+      return grant.meta.changes ? 'passed' : 'expired';
+    }
+    const [attempt, , removed] = await this.d1.batch([
+      query(`UPDATE verification SET attempts = attempts + 1 WHERE ${active} AND attempts < ?`,
+            ...args, MAX_VERIFY_ATTEMPTS),
+      query(`INSERT OR IGNORE INTO blocked_users (user_id, blocked_at)
+             SELECT user_id, ? FROM verification WHERE ${active} AND attempts >= ?`,
+            now, ...args, MAX_VERIFY_ATTEMPTS),
+      query(`DELETE FROM verification WHERE ${active} AND attempts >= ?`, ...args, MAX_VERIFY_ATTEMPTS)
+    ]);
+    if (!attempt.meta.changes) return 'expired';
+    return removed.meta.changes ? 'blocked' : 'incorrect';
   }
 
-  async deleteVerification(userId) {
-    await this.d1.prepare(
-      'DELETE FROM verification WHERE user_id = ?'
-    ).bind(userId.toString()).run();
-  }
-
-  // 验证成功状态
   async isVerified(userId) {
     const result = await this.d1.prepare(
       'SELECT user_id FROM verified_users WHERE user_id = ? AND expiry_time > ?'
     ).bind(userId.toString(), Date.now()).first();
     
     return !!result;
-  }
-
-  async setVerified(userId, expirationTtl = 259200) {
-    const expiryTime = Date.now() + (expirationTtl * 1000);
-    await this.d1.prepare(
-      'INSERT OR REPLACE INTO verified_users (user_id, expiry_time) VALUES (?, ?)'
-    ).bind(userId.toString(), expiryTime).run();
   }
 
   // 屏蔽用户操作
@@ -197,8 +206,8 @@ class Database {
   // 消息映射操作
   async getMessageMap(key) {
     const result = await this.d1.prepare(
-      'SELECT mapped_value FROM message_mappings WHERE mapping_key = ?'
-    ).bind(key).first();
+      'SELECT mapped_value FROM message_mappings WHERE mapping_key = ? AND created_at > ?'
+    ).bind(key, Date.now() - MESSAGE_MAP_TTL * 1000).first();
     
     return result?.mapped_value || null;
   }
@@ -226,10 +235,13 @@ class Database {
 
   // 清理过期验证记录
   async cleanupExpiredVerifications() {
-    const fiveMinutesAgo = Date.now() - 300000;
+    const cutoff = Date.now() - VERIFICATION_TTL * 1000;
     await this.d1.prepare(
       'DELETE FROM verification WHERE created_at < ?'
-    ).bind(fiveMinutesAgo).run();
+    ).bind(cutoff).run();
+    await this.d1.prepare('DELETE FROM verified_users WHERE expiry_time <= ?').bind(Date.now()).run();
+    await this.d1.prepare('DELETE FROM message_mappings WHERE created_at <= ?')
+      .bind(Date.now() - MESSAGE_MAP_TTL * 1000).run();
   }
 }
 
@@ -287,6 +299,10 @@ function forwardMessage(msg) {
  * Webhook 监听 (Cloudflare Workers)
  */
 export default {
+  async scheduled(event, env) {
+    await new Database(env.lan).cleanupExpiredVerifications();
+  },
+
   async fetch(request, env, ctx) {
     // 初始化配置
     initConfig(env);
@@ -503,57 +519,29 @@ async function handleListWhitelist(message) {
 /**
  * 处理回调查询（按钮点击）
  */
+async function checkAnswer(userId, challenge, choice) {
+  const state = await db.getVerificationState(userId);
+  if (!state || !state.answer.startsWith(challenge + ':')) return 'expired';
+  return db.recordAnswer(userId, state, state.answer === challenge + ':' + choice);
+}
+
 async function onCallbackQuery(callbackQuery) {
-  try {
-    const userId = callbackQuery.from.id.toString();
-    const data = callbackQuery.data;
-    const messageId = callbackQuery.message.message_id;
-
-    // 格式: verify_{answer}_{correctAnswer}
-    if (!data.startsWith('verify_')) {
-      return;
-    }
-
-    const [, userAnswer, correctAnswer] = data.split('_');
-
-    if (userAnswer === correctAnswer) {
-      await db.setVerified(userId);
-      await db.deleteVerification(userId);
-      
-      await requestTelegram('editMessageText', makeReqBody({
-        chat_id: userId,
-        message_id: messageId,
-        text: '✅ 验证成功，你现在可以使用机器人了！',
-        reply_markup: undefined
-      }));
-    } else {
-      // 记录尝试次数
-      const verState = await db.getVerificationState(userId);
-      const attempts = (verState?.attempts || 0) + 1;
-      
-      if (attempts >= MAX_VERIFY_ATTEMPTS) {
-        await db.blockUser(userId);
-        await db.deleteVerification(userId);
-        
-        await requestTelegram('editMessageText', makeReqBody({
-          chat_id: userId,
-          message_id: messageId,
-          text: '❌ 验证失败次数过多，已屏蔽',
-          reply_markup: undefined
-        }));
-      } else {
-        await db.updateVerificationAttempts(userId, attempts);
-        
-        await requestTelegram('answerCallbackQuery', makeReqBody({
-          callback_query_id: callbackQuery.id,
-          text: `❌ 回答错误 (${attempts}/${MAX_VERIFY_ATTEMPTS})，请重新尝试`,
-          show_alert: true
-        }));
-      }
-    }
-  } catch (err) {
-    console.error('处理回调查询错误:', err);
-  }
+  const userId = String(callbackQuery.from.id);
+  const data = callbackQuery.data;
+  if (typeof data !== 'string' || !data.startsWith('verify_')) return;
+  const match = /^verify_([0-9a-f]{32})_(\d{2})$/.exec(data);
+  const status = match && String(callbackQuery.message?.chat?.id) === userId
+    ? await checkAnswer(userId, match[1], match[2]) : 'expired';
+  const notice = status === 'expired' ? '题目已失效，请重新发送消息获取新题'
+    : status === 'incorrect' ? '回答错误，请重新尝试' : '';
+  await requestTelegram('answerCallbackQuery', makeReqBody({
+    callback_query_id: callbackQuery.id, text: notice, show_alert: !!notice
+  })).catch(() => console.warn('回调通知发送失败'));
+  if (notice) return;
+  await requestTelegram('editMessageText', makeReqBody({
+    chat_id: userId, message_id: callbackQuery.message.message_id,
+    text: status === 'passed' ? '✅ 验证成功，你现在可以使用机器人了！' : '❌ 验证失败次数过多，已屏蔽'
+  }));
 }
 
 /**
@@ -613,7 +601,8 @@ async function handleGuestMessage(message) {
 
       if (!verState) {
         const { question, answer } = generateMathProblem();
-        await db.setVerification(chatId, answer, 0);
+        const challenge = crypto.randomUUID().replaceAll('-', '');
+        await db.setVerification(chatId, challenge + ':' + answer, 0);
 
         const options = generateOptions(parseInt(answer));
 
@@ -623,14 +612,14 @@ async function handleGuestMessage(message) {
         const keyboard = {
           inline_keyboard: [
             [
-              { text: formattedOptions[0], callback_data: `verify_${formattedOptions[0]}_${answer}` },
-              { text: formattedOptions[1], callback_data: `verify_${formattedOptions[1]}_${answer}` },
-              { text: formattedOptions[2], callback_data: `verify_${formattedOptions[2]}_${answer}` }
+              { text: formattedOptions[0], callback_data: `verify_${challenge}_${formattedOptions[0]}` },
+              { text: formattedOptions[1], callback_data: `verify_${challenge}_${formattedOptions[1]}` },
+              { text: formattedOptions[2], callback_data: `verify_${challenge}_${formattedOptions[2]}` }
             ],
             [
-              { text: formattedOptions[3], callback_data: `verify_${formattedOptions[3]}_${answer}` },
-              { text: formattedOptions[4], callback_data: `verify_${formattedOptions[4]}_${answer}` },
-              { text: formattedOptions[5], callback_data: `verify_${formattedOptions[5]}_${answer}` }
+              { text: formattedOptions[3], callback_data: `verify_${challenge}_${formattedOptions[3]}` },
+              { text: formattedOptions[4], callback_data: `verify_${challenge}_${formattedOptions[4]}` },
+              { text: formattedOptions[5], callback_data: `verify_${challenge}_${formattedOptions[5]}` }
             ]
           ]
         };
